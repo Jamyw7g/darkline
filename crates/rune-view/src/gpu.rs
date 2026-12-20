@@ -820,6 +820,7 @@ mod imp {
         /// What the target shows: `((scene_ptr, theme), device_rect, clip_rect, visible)` per slot.
         /// Including `clip_rect` ensures sub-rect widget moves or resizes re-render cleanly.
         drawn: Vec<Drawn>,
+        last_shift: Option<[f32; 2]>,
         unchecked: bool,
         stalls: u32,
         busy: bool,
@@ -1069,7 +1070,7 @@ mod imp {
             match built {
                 Ok((renderer, presenter)) => {
                     tracing::info!("pages drawn on the GPU: {}", gpu.adapter);
-                    self.eng = Some(Engine { gpu, renderer, presenter, target: None, drawn: Vec::new(), unchecked: false, stalls: 0, busy: false });
+                    self.eng = Some(Engine { gpu, renderer, presenter, target: None, drawn: Vec::new(), last_shift: None, unchecked: false, stalls: 0, busy: false });
                     if let Some(s) = scenes {
                         if s.ready.load(Ordering::Acquire) != READY && !rune::is_headless() {
                             self.settle = true;
@@ -1238,6 +1239,10 @@ mod imp {
             }
             self.frames.set(gate::Kind::Other);
             let shift = if again || drawn == eng.drawn { None } else { moved_only(&eng.drawn, &drawn, (w, h)) };
+            // The shift is relative to the cached texture. It can stay nonzero after a pan
+            // stops, so keep the work buffers only while the shift is changing.
+            let moved = shift != eng.last_shift;
+            eng.last_shift = shift;
             let rendered = drawn != eng.drawn && shift.is_none() || again;
             if rendered {
                 let t = rune::time::now();
@@ -1306,7 +1311,7 @@ mod imp {
                         eprintln!("trace: {:>7.1} ms gpu: a new view in {:.1} ms with the CPUs {:.0}% busy: not counted", trace_ms(), took.as_secs_f64() * 1e3, busy * 100.0);
                     }
                 }
-            } else if eng.busy && !eng.unchecked && shift.is_none() {
+            } else if eng.busy && !eng.unchecked && !moved {
                 eng.renderer.free_work();
                 eng.busy = false;
             }
@@ -1373,7 +1378,7 @@ mod imp {
             let extra = overlays.prepare(f);
             let clear = f.rt.clear_color();
             f.prepare_ui();
-            if !rendered && shift.is_none() && extra.is_none_or(|e| !e.fresh) {
+            if !rendered && !moved && extra.is_none_or(|e| !e.fresh) {
                 f.effects_unchanged();
             }
             let device = &eng.gpu.device;
