@@ -927,7 +927,20 @@ mod imp {
     }
 
     impl Engine {
+        fn release_work(&mut self) {
+            if self.busy && !self.unchecked {
+                self.renderer.free_work();
+                self.busy = false;
+            }
+        }
+
         fn failed(&mut self, scenes: Option<&Scenes>, sites: &[Site], why: &str) {
+            self.unchecked = false;
+            self.drawn.clear();
+            self.release_work();
+            if sites.is_empty() {
+                return;
+            }
             self.stalls += 1;
             let Some(scenes) = scenes else { return };
             if self.stalls == 1 {
@@ -1204,7 +1217,24 @@ mod imp {
                     }
                 }
             }
+            // The grid can replace GPU pages with previews mid-frame. Poll even without
+            // page slots, and check for a completed report before declaring a timeout.
+            let mut again = false;
+            if eng.unchecked
+                && let Some(ok) = eng.renderer.last_frame_ok(&eng.gpu, false)
+            {
+                eng.unchecked = false;
+                again = !ok;
+            } else if eng.unchecked && eng.renderer.stalled() {
+                eng.failed(host.scenes(&f.rt.state), &sites, "a frame didn't finish in time");
+                draw_ui(f, overlays);
+                return;
+            }
             if sites.is_empty() {
+                if again {
+                    eng.drawn.clear();
+                }
+                eng.release_work();
                 draw_ui(f, overlays);
                 return;
             }
@@ -1215,25 +1245,10 @@ mod imp {
                 eng.target = Some((t, v));
                 eng.drawn.clear();
             }
-            if eng.unchecked && eng.renderer.stalled() {
-                eng.failed(host.scenes(&f.rt.state), &sites, "a frame didn't finish in time");
-                eng.unchecked = false;
-                eng.drawn.clear();
-                draw_ui(f, overlays);
-                return;
-            }
-            let mut again = false;
-            if eng.unchecked
-                && let Some(ok) = eng.renderer.last_frame_ok(&eng.gpu, false)
-            {
-                eng.unchecked = false;
-                again = !ok;
-            }
             let drawn: Vec<Drawn> = sites
                 .iter()
                 .map(|s| ((Arc::as_ptr(&s.scene) as usize, s.key.theme), s.rect, s.clip, clipped_bounds(s.rect, s.clip, (w, h)).is_some()))
                 .collect();
-            let view = &eng.target.as_ref().unwrap().1;
             if self.clock.is_none_or(|(at, _)| at.elapsed() > std::time::Duration::from_millis(500)) {
                 self.clock = gate::Clock::now().map(|c| (rune::time::now(), c));
             }
@@ -1244,6 +1259,10 @@ mod imp {
             let moved = shift != eng.last_shift;
             eng.last_shift = shift;
             let rendered = drawn != eng.drawn && shift.is_none() || again;
+            if !rendered && !moved {
+                eng.release_work();
+            }
+            let view = &eng.target.as_ref().unwrap().1;
             if rendered {
                 let t = rune::time::now();
                 let placements: Vec<Placement<'_>> = sites
@@ -1283,8 +1302,6 @@ mod imp {
                     }
                     Err(e) => {
                         eng.failed(host.scenes(&f.rt.state), &sites, &e.to_string());
-                        eng.unchecked = false;
-                        eng.drawn.clear();
                         draw_ui(f, overlays);
                         return;
                     }
@@ -1311,9 +1328,6 @@ mod imp {
                         eprintln!("trace: {:>7.1} ms gpu: a new view in {:.1} ms with the CPUs {:.0}% busy: not counted", trace_ms(), took.as_secs_f64() * 1e3, busy * 100.0);
                     }
                 }
-            } else if eng.busy && !eng.unchecked && !moved {
-                eng.renderer.free_work();
-                eng.busy = false;
             }
             let mut too_slow = std::mem::take(&mut self.slow);
             if let Some((took, busy, rx)) = &self.check
