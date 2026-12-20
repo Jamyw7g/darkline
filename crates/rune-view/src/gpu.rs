@@ -1253,12 +1253,17 @@ mod imp {
                 self.clock = gate::Clock::now().map(|c| (rune::time::now(), c));
             }
             self.frames.set(gate::Kind::Other);
-            let shift = if again || drawn == eng.drawn { None } else { moved_only(&eng.drawn, &drawn, (w, h)) };
+            let same = drawn == eng.drawn;
+            if again && !same {
+                // A different view needs its own allocation after a failed frame.
+                eng.release_work();
+            }
+            let shift = if again || same { None } else { moved_only(&eng.drawn, &drawn, (w, h)) };
             // The shift is relative to the cached texture. It can stay nonzero after a pan
             // stops, so keep the work buffers only while the shift is changing.
             let moved = shift != eng.last_shift;
             eng.last_shift = shift;
-            let rendered = drawn != eng.drawn && shift.is_none() || again;
+            let rendered = !same && shift.is_none() || again;
             if !rendered && !moved {
                 eng.release_work();
             }
@@ -1274,6 +1279,8 @@ mod imp {
                     })
                     .collect();
                 let new_scene = drawn.iter().any(|(p, _, _, vis)| *vis && !eng.drawn.iter().any(|(q, _, _, was_vis)| *was_vis && q == p));
+                // Even the first submission can allocate buffers before failing.
+                eng.busy = true;
                 let res = if new_scene {
                     eng.renderer.render_complete(&eng.gpu, view, w, h, Color::TRANSPARENT, &placements).map(|_| false)
                 } else {
@@ -1310,7 +1317,6 @@ mod imp {
                     eprintln!("trace: {:>7.1} ms gpu: {} page(s) at {}x{} in {:.1} ms{}", trace_ms(), sites.len(), w, h, t.elapsed().as_secs_f64() * 1e3, if new_scene { " (waited)" } else { "" });
                 }
                 eng.drawn = drawn;
-                eng.busy = true;
                 self.frames.set(if new_scene { gate::Kind::Other } else { gate::Kind::Moving });
                 let took = t.elapsed();
                 if gate::ENABLED && took > gate::WORTH_CHECKING {

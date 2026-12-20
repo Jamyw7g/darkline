@@ -229,7 +229,7 @@ pub struct Renderer {
     /// When the oldest frame the GPU hasn't reported on was submitted.
     submitted: Option<std::time::Instant>,
     frames: u64,
-    /// The last frame would need more than `MAX_WORK_BYTES`: the next render fails.
+    /// The last frame hit a device or memory limit. Retrying it would not help.
     over: bool,
     /// The last frame ran out of room: its output is incomplete.
     failed: bool,
@@ -276,6 +276,7 @@ impl Renderer {
     /// Fold the GPU's report on a frame into the buffer sizes. True when the frame fit.
     fn account(&mut self, used: BumpAllocators) -> bool {
         let before_growth = self.sizes;
+        let before_bytes = self.work_bytes();
         let s = &mut self.sizes;
         let max = self.max_elems;
         let fit = used.failed == 0;
@@ -313,8 +314,10 @@ impl Renderer {
             // check of its own: a smaller segments buffer corrupts the frame (or hangs the GPU).
             s.segments = s.segments.max(s.seg_counts);
             self.quiet_frames = 0;
-            if self.work_bytes() > MAX_WORK_BYTES {
-                // Past this the page goes to the CPU instead of taking gigabytes of GPU memory.
+            // An individual buffer can hit the device limit below the total budget.
+            // Retrying an unchanged allocation would redraw the same failed frame forever.
+            let bytes = self.work_bytes();
+            if bytes > MAX_WORK_BYTES || bytes <= before_bytes {
                 self.over = true;
                 self.sizes = before_growth;
             }
@@ -458,8 +461,10 @@ impl Renderer {
                 self.frame.pop_layer();
             }
         }
-        // Learn from the previous frame first, if its report is in.
+        // A report that landed during encoding can size the new frame, but an
+        // overflow belongs to the frame we just replaced.
         self.last_frame_ok(gpu, false);
+        self.over = false;
         let params = vello::RenderParams { base_color: background, width, height, antialiasing_method: vello::AaConfig::Area };
         // The command list starts with a fixed allocation per 16x16 tile of the target; the
         // GPU reports only the dynamic part, which is what `sizes.ptcl` tracks.
@@ -476,8 +481,10 @@ impl Renderer {
             .map_err(|e| Error::new(ErrorKind::Render, format!("GPU render: {e}")))
     }
 
-    /// Give back the work buffers; the next render allocates them again.
+    /// End the current batch without retrying its last frame. The next render allocates
+    /// fresh work buffers and must not inherit a discarded frame's overflow.
     pub fn free_work(&mut self) {
+        self.over = false;
         self.vello.free_pooled_buffers();
     }
 
@@ -528,7 +535,7 @@ pub const WATCHDOG: std::time::Duration = std::time::Duration::from_secs(2);
 const MAX_WORK_BYTES: u64 = 1 << 30;
 
 fn too_big() -> Error {
-    Error::new(ErrorKind::Render, "the page needs more GPU memory than allowed (1 GB of work buffers)")
+    Error::new(ErrorKind::Render, "the page exceeds the GPU work buffer limits")
 }
 
 fn timed_out() -> Error {
